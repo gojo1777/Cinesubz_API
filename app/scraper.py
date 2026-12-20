@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import html as htmlmod
 import re
 from typing import Any
@@ -9,9 +10,28 @@ QUALITIES = ("2160p", "1080p", "720p", "480p", "360p")
 _CARD_RE = re.compile(
     r'href="(https://cinesubz\.net/movies/[^"/]+/)"\s+title="([^"]*)"', re.S
 )
-_ZT_RE = re.compile(
-    r'(/zt-links/[a-z0-9]+/)"[^>]*>.{0,500}?movie-download-meta">([^<]+)<', re.S
+_ZT_META_RE = re.compile(
+    r'href="(?:https://cinesubz\.net)?(/zt-links/[A-Za-z0-9_-]+/?)"[^>]*>(.*?)</a>',
+    re.S | re.I,
 )
+_ZT_ANY_RE = re.compile(
+    r'href="(?:https://cinesubz\.net)?(/zt-links/[A-Za-z0-9_-]+/?)"',
+    re.I,
+)
+_TGO_RE = re.compile(r'href="([^"]*(?:/tgo/|t\.me/|telegram\.me/)[^"]*)"', re.I)
+
+
+def _decode_tgo(url: str) -> str:
+    m = re.search(r"/tgo/([A-Za-z0-9+/=_-]+)", url)
+    if not m:
+        return url
+    payload = m.group(1).replace("-", "+").replace("_", "/")
+    payload += "=" * (-len(payload) % 4)
+    try:
+        decoded = base64.b64decode(payload).decode("utf-8", errors="ignore").strip()
+        return decoded if decoded.startswith("http") else url
+    except Exception:
+        return url
 
 
 def normalize_search_query(q: str) -> list[str]:
@@ -116,28 +136,84 @@ def parse_cards(page: str) -> list[dict[str, Any]]:
 
 
 def parse_movie_details(base_url: str, movie_url: str, body: str) -> dict[str, Any]:
-    title_m = re.search(r"<h3>(.*?)</h3>", body, re.S)
-    desc_m = re.search(r'<div class="details-desc">(.*?)</div>', body, re.S)
-    poster_m = re.search(r'class="poster-img"[^>]*src="([^"]+)"', body)
+    title_m = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S) or re.search(
+        r"<h3>(.*?)</h3>", body, re.S
+    )
+    desc_m = re.search(
+        r'<div[^>]*class="[^"]*details-desc[^"]*"[^>]*>(.*?)</div>', body, re.S
+    )
+    poster_m = re.search(
+        r'class="[^"]*poster-img[^"]*"[^>]*src="([^"]+)"', body
+    ) or re.search(
+        r'src="(https://cinesubz\.net/wp-content/uploads/[^"]+)"', body
+    )
 
     links: list[dict[str, Any]] = []
-    for match in _ZT_RE.finditer(body):
-        meta = match.group(2).strip()
-        quality = next((q for q in QUALITIES if q in meta.lower()), None)
-        size_m = re.search(r"([\d.]+\s*(?:GB|MB))", meta, re.I)
+    seen_zt: set[str] = set()
+
+    for match in _ZT_META_RE.finditer(body):
+        path = match.group(1)
+        if not path.endswith("/"):
+            path += "/"
+        zt_url = base_url + path
+        if zt_url in seen_zt:
+            continue
+        seen_zt.add(zt_url)
+
+        window = body[max(0, match.start() - 250) : min(len(body), match.end() + 450)]
+        raw_label = htmlmod.unescape(re.sub(r"<[^>]+>", " ", match.group(2)))
+        meta = re.sub(r"\s+", " ", raw_label).strip()
+        if not meta:
+            win_txt = htmlmod.unescape(re.sub(r"<[^>]+>", " ", window))
+            meta = re.sub(r"\s+", " ", win_txt).strip()[:120]
+
+        quality = next((q for q in QUALITIES if q in f"{meta} {window}".lower()), None)
+        size_m = re.search(r"([\d.]+\s*(?:GB|MB))", f"{meta} {window}", re.I)
         links.append({
-            "zt": base_url + match.group(1),
+            "zt": zt_url,
             "quality": quality,
             "size": size_m.group(1) if size_m else None,
-            "label": meta,
+            "label": meta or path,
         })
+
+    if not links:
+        for match in _ZT_ANY_RE.finditer(body):
+            path = match.group(1)
+            if not path.endswith("/"):
+                path += "/"
+            zt_url = base_url + path
+            if zt_url in seen_zt:
+                continue
+            seen_zt.add(zt_url)
+            window = body[max(0, match.start() - 200) : min(len(body), match.end() + 200)]
+            quality = next((q for q in QUALITIES if q in window.lower()), None)
+            links.append({
+                "zt": zt_url,
+                "quality": quality,
+                "size": None,
+                "label": quality or path,
+            })
+
+    telegram_links: list[str] = []
+    seen_tg: set[str] = set()
+    for match in _TGO_RE.finditer(body):
+        raw_href = htmlmod.unescape(match.group(1))
+        decoded = _decode_tgo(raw_href)
+        if decoded not in seen_tg:
+            seen_tg.add(decoded)
+            telegram_links.append(decoded)
 
     return {
         "url": movie_url,
-        "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", title_m.group(1)).strip()) if title_m else None,
+        "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", title_m.group(1)).strip())
+        if title_m
+        else None,
         "poster": poster_m.group(1) if poster_m else None,
-        "description": htmlmod.unescape(re.sub(r"<[^>]+>", "", desc_m.group(1))).strip() if desc_m else None,
+        "description": htmlmod.unescape(re.sub(r"<[^>]+>", "", desc_m.group(1))).strip()
+        if desc_m
+        else None,
         "links": links,
+        "telegram_links": telegram_links,
     }
 
 
