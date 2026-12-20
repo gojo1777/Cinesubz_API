@@ -49,7 +49,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="1.3", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="1.4", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -83,6 +83,14 @@ async def get_nonce() -> str:
     nonce = match.group(1)
     cache.set("nonce", nonce, 600)
     return nonce
+
+
+@app.get("/")
+async def root():
+    return {
+        "ok": True,
+        "endpoints": ["/health", "/latest", "/search", "/movie", "/download", "/docs"],
+    }
 
 
 @app.get("/health")
@@ -184,6 +192,7 @@ async def download(
 
     resolved_zt: str | None = None
     direct_drive: str | None = None
+    fallback_telegram: list[str] = []
 
     if zt:
         if not zt.startswith(settings.base_url + "/zt-links/"):
@@ -199,19 +208,32 @@ async def download(
             raise HTTPException(400, "movie must be a cinesubz.net url")
         body = await get_text(movie)
         details = parse_movie_details(settings.base_url, movie, body)
+        fallback_telegram = details.get("telegram_links") or []
+
         wanted = (quality or "").strip().lower()
         hit = next(
             (
                 item["zt"]
                 for item in details["links"]
-                if not wanted
-                or wanted == (item.get("quality") or "").lower()
-                or wanted in item["label"].lower()
+                if wanted
+                and (
+                    wanted == (item.get("quality") or "").lower()
+                    or wanted in item["label"].lower()
+                )
             ),
             None,
         )
+        if not hit and details["links"]:
+            hit = details["links"][0]["zt"]
         if not hit:
-            raise HTTPException(404, f"quality '{quality}' not found on that page")
+            if fallback_telegram:
+                return {
+                    "kind": "telegram",
+                    "url": fallback_telegram[0],
+                    "telegram_links": fallback_telegram,
+                    "cached": False,
+                }
+            raise HTTPException(404, "no download links found on that movie page")
         resolved_zt = hit
 
     cache_target = resolved_zt or direct_drive
@@ -251,6 +273,13 @@ async def download(
                 errors.append(f"{mode}: {type(exc).__name__}: {exc}")
                 log.exception("strategy %s crashed", mode)
 
+        if fallback_telegram:
+            return {
+                "kind": "telegram",
+                "url": fallback_telegram[0],
+                "telegram_links": fallback_telegram,
+                "errors": errors,
+            }
         raise HTTPException(502, {"errors": errors})
 
     result, was_cached = await cache.get_or_compute(cache_key, settings.direct_ttl, compute_download)
