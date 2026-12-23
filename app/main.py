@@ -35,6 +35,7 @@ AES_KEY = os.getenv("CINESUBZ_AES_KEY", "7kcvRxIJpbCiXOKhp3jOxQDWtr")
 DIRECT_TTL = int(os.getenv("CINESUBZ_DIRECT_TTL", str(11 * 3600)))
 BROWSER = os.getenv("ENABLE_BROWSER", "0") == "1"
 ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+DEBUG_HOSTS = ("cinesubz.lk", "cinesubz.net", "csplayer2.space")
 QUALITIES = ("2160p", "1080p", "720p", "480p", "360p")
 
 log = logging.getLogger("cinesubz")
@@ -236,7 +237,7 @@ def split_extras(url: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------- scrape
-_CARD = re.compile(r'href="(https?://[^"]*/movies?/[^"/]+/)"[^>]*>(.*?)</a>', re.S | re.I)
+_CARD = re.compile(r'<a\s[^>]*?href="(https?://[^"]*/movies?/(?!feed/)[^"/]+/)"[^>]*>(.*?)</a>', re.S | re.I)
 _ZT_A = re.compile(r'href="([^"]*/zt-links?[^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
 _ZT_ANY = re.compile(r'href="([^"]*/zt-links?[^"]*)"', re.I)
 _TGO = re.compile(r'href="([^"]*(?:/tgo/|t\.me/|telegram\.me/)[^"]*)"', re.I)
@@ -270,6 +271,9 @@ def cards(page: str) -> list[dict[str, Any]]:
         seen.add(url)
         title = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
         w = page[m.end(): m.end() + 1200]
+        attr = re.search(r'\stitle="([^"]+)"', m.group(0).split(">", 1)[0])
+        if attr:
+            title = htmlmod.unescape(attr.group(1)).strip()
         p = re.search(r'src="([^"]*/wp-content/uploads/[^"]+)"', w)
         im = re.search(r'imdb-score[^>]*>\s*([\d.]+)', w) or re.search(r"★\s*([\d.]+)", w)
         q = re.search(r'(?:data-quality|badge-quality)[^>]*>\s*([^<]{2,12})<', w)
@@ -517,7 +521,8 @@ async def movie(url: str):
     if not _host_ok(url, ("cinesubz.lk", "cinesubz.net")):
         raise HTTPException(400, "must be a cinesubz movie url")
     final_url, body = await get_page(url)
-    t = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S) or re.search(r"<h3>(.*?)</h3>", body, re.S)
+    t = (re.search(r'<meta property="og:title" content="([^"]*)"', body)
+         or re.search(r"<h3>(.*?)</h3>", body, re.S))
     return {
         "url": final_url,
         "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", t.group(1)).strip()) if t else None,
@@ -637,6 +642,8 @@ async def download(
 
 @app.get("/debug")
 async def debug(url: str):
+    if not _host_ok(url, DEBUG_HOSTS):
+        raise HTTPException(400, "must be a cinesubz or csplayer2 url")
     final_url, body = await get_page(url, referer=BASE + "/")
     diag: dict[str, Any] = {
         "input": url,
